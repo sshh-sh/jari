@@ -384,10 +384,9 @@ function getRosterInfo(marker) {
 }
 
 // ===================================================================
-// ★ 1회용 설정 함수 - Apps Script 편집기에서 한 번 실행하면 K열부터 학년별
-// 명렬표 칸(반/번호/이름/모둠장 기록)이 자동으로 생성됩니다.
-// 지금까지 저장된 모둠 결과에 등장한 학생들을 모아 만들며, 이미 채워진
-// 모둠장 기록은 그대로 보존됩니다. 이후 새 학생이 추가되면 다시 실행해도 됨.
+// 명렬표 보충. 시트에 적힌 명렬표(번호·순서·빈 번호)가 기준이므로 있는 학생은 건드리지 않는다.
+// 반마다 '가장 최근 달'의 모둠 결과에만 있고 명렬표에 없는 학생을 그 반 맨 아래에 덧붙인다.
+// (옛 결과까지 모으면 전출한 학생이 되살아난다)
 // ===================================================================
 function setupLeaderRoster() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -397,86 +396,74 @@ function setupLeaderRoster() {
   const resultLastRow = getResultLastRow(sheet);
   if (resultLastRow < 2) { Logger.log('저장된 결과가 없습니다.'); return; }
 
-  const data = sheet.getRange(2, 1, resultLastRow-1, 9).getValues();
-  const rosterByClass = {}; // { "3-1": Set(이름) }
-
-  data.forEach(row => {
+  const latest = {}; // { "3-1": {key: 년*100+월, names: [...]} }
+  sheet.getRange(2, 1, resultLastRow-1, 9).getValues().forEach(row => {
     const className = String(row[0]);
-    const gradeMatch = className.match(/(\d+)학년/);
-    const classNumMatch = className.match(/(\d+)반/);
+    const gradeMatch = className.match(/(d+)학년/);
+    const classNumMatch = className.match(/(d+)반/);
     if (!gradeMatch || !classNumMatch) return;
     const marker = gradeMatch[1] + '-' + classNumMatch[1];
-    if (!rosterByClass[marker]) rosterByClass[marker] = new Set();
+    const key = Number(row[1]) * 100 + Number(row[2]);
+    if (latest[marker] && latest[marker].key >= key) return;
+    const names = [];
     for (let c = 3; c <= 8; c++) {
-      const cell = row[c];
-      if (!cell) continue;
-      String(cell).split(',').map(s => s.trim()).filter(Boolean).forEach(name => rosterByClass[marker].add(name));
+      String(row[c] || '').split(',').map(s => s.trim()).filter(Boolean).forEach(n => names.push(n));
     }
+    latest[marker] = {key: key, names: names};
   });
 
-  const markersByGrade = {};
-  Object.keys(rosterByClass).forEach(marker => {
-    const grade = marker.split('-')[0];
-    if (!markersByGrade[grade]) markersByGrade[grade] = [];
-    markersByGrade[grade].push(marker);
-  });
-
-  Object.keys(markersByGrade).forEach(grade => {
+  Object.keys(GRADE_COLS).forEach(grade => {
     const cols = GRADE_COLS[grade];
-    if (!cols) return;
-    markersByGrade[grade].sort();
-    writeGradeRoster(sheet, cols, markersByGrade[grade], rosterByClass);
-  });
-
-  Logger.log('명렬표 생성 완료!');
-}
-
-function writeGradeRoster(sheet, cols, markers, rosterByClass) {
-  const existingRecord = readExistingLeaderRecords(sheet, cols);
-
-  sheet.getRange(1, cols.classCol, 1, 5).setValues([['반','번호','이름','모둠장 기록(월)','매니저']]);
-  sheet.getRange(1, cols.classCol, 1, 5).setFontWeight('bold').setBackground('#534AB7').setFontColor('white');
-
-  let row = 2;
-  markers.forEach(marker => {
-    const names = [...rosterByClass[marker]].sort();
-    names.forEach((name, idx) => {
-      const existing = existingRecord[marker + '|' + name] || {};
-      // 반 마커("3-1" 등)를 그대로 두면 구글시트가 날짜로 자동 변환해버리므로 텍스트 서식 강제
-      sheet.getRange(row, cols.classCol).setNumberFormat('@').setValue(idx === 0 ? marker : '');
-      sheet.getRange(row, cols.numCol).setValue(idx + 1);
-      sheet.getRange(row, cols.nameCol).setNumberFormat('@').setValue(name);
-      sheet.getRange(row, cols.countCol).setNumberFormat('@').setValue(existing.count || '');
-      sheet.getRange(row, cols.mgrCol).setNumberFormat('@').setValue(existing.mgr || '');
-      row++;
+    const blocks = readRosterBlocks(sheet, cols);
+    let changed = false;
+    Object.keys(latest).filter(m => m.split('-')[0] === grade).sort().forEach(marker => {
+      if (!blocks[marker]) blocks[marker] = [];
+      const rows = blocks[marker];
+      const known = new Set(rows.map(r => r[1].replace(/s/g, '')));
+      let num = rows.reduce((max, r) => Math.max(max, Number(r[0]) || 0), 0);
+      latest[marker].names.slice().sort().forEach(name => {
+        if (known.has(name.replace(/s/g, ''))) return;
+        rows.push([++num, name, '', '']);
+        known.add(name.replace(/s/g, ''));
+        changed = true;
+      });
     });
+    if (changed) writeRosterBlocks(sheet, cols, blocks);
   });
+
+  Logger.log('명렬표 확인 완료');
 }
 
-// 이미 명렬표에 있던 학생의 모둠장 기록(월)/매니저 표시를 보존하기 위해 미리 읽어둠
-function readExistingLeaderRecords(sheet, cols) {
+// 학년 블록을 { 반마커: [[번호, 이름, 모둠장 기록, 매니저], ...] } 로 읽는다. 번호만 있는 빈 줄도 유지.
+function readRosterBlocks(sheet, cols) {
+  const blocks = {};
   const lastRow = sheet.getLastRow();
-  const result = {};
-  if (lastRow < 2) return result;
+  if (lastRow < 2) return blocks;
+  let marker = '';
+  sheet.getRange(2, cols.classCol, lastRow-1, 5).getValues().forEach(v => {
+    const m = String(v[0]).trim();
+    if (m) { marker = m; if (!blocks[marker]) blocks[marker] = []; }
+    if (!marker) return;
+    if (v[1] === '' && String(v[2]).trim() === '') return;
+    blocks[marker].push([v[1], String(v[2]).trim(), String(v[3]).trim(), String(v[4]).trim()]);
+  });
+  return blocks;
+}
 
-  const classValues  = sheet.getRange(2, cols.classCol, lastRow-1, 1).getValues();
-  const nameValues   = sheet.getRange(2, cols.nameCol,  lastRow-1, 1).getValues();
-  const recordValues = sheet.getRange(2, cols.countCol, lastRow-1, 1).getValues();
-  const mgrValues    = sheet.getRange(2, cols.mgrCol,   lastRow-1, 1).getValues();
-
-  let curMarker = '';
-  for (let i = 0; i < classValues.length; i++) {
-    const marker = String(classValues[i][0]).trim();
-    if (marker) curMarker = marker;
-    const name = String(nameValues[i][0]).trim();
-    if (curMarker && name) {
-      result[curMarker + '|' + name] = {
-        count: String(recordValues[i][0] || '').trim(),
-        mgr: String(mgrValues[i][0] || '').trim()
-      };
-    }
-  }
-  return result;
+// 학년 블록 전체를 다시 쓴다(남는 줄은 비움). 반 마커가 날짜로 바뀌지 않게 글자 서식을 먼저 지정한다.
+function writeRosterBlocks(sheet, cols, blocks) {
+  const out = [];
+  Object.keys(blocks).sort().forEach(marker => {
+    blocks[marker].forEach((r, i) => out.push([i === 0 ? marker : '', r[0], r[1], r[2], r[3]]));
+  });
+  const oldRows = Math.max(sheet.getLastRow() - 1, 0);
+  if (oldRows) sheet.getRange(2, cols.classCol, oldRows, 5).clearContent();
+  sheet.getRange(1, cols.classCol, 1, 5).setValues([['반','번호','이름','모둠장 기록(월)','매니저']])
+    .setFontWeight('bold').setBackground('#534AB7').setFontColor('white');
+  if (!out.length) return;
+  sheet.getRange(2, cols.classCol, out.length, 1).setNumberFormat('@');
+  sheet.getRange(2, cols.nameCol, out.length, 3).setNumberFormat('@');
+  sheet.getRange(2, cols.classCol, out.length, 5).setValues(out);
 }
 
 // 캡처 복구용: marker 반의 학생별 모둠장 기록(월 배열)/매니저 여부를 한 번에 직접 설정(덮어쓰기).
